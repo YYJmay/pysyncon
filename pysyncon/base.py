@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing import Any, Optional, Literal, Sequence
 from abc import ABCMeta, abstractmethod
+import time
 
 import numpy as np
 import pandas as pd
@@ -469,7 +470,8 @@ class VanillaOptimMixin:
         X1: np.ndarray,
         qp_method: Literal["SLSQP"] = "SLSQP",
         qp_options: dict = {"maxiter": 1000},
-    ) -> tuple[np.ndarray, float]:
+        return_diagnostics: bool = False,
+    ) -> tuple[np.ndarray, float] | tuple[np.ndarray, float, dict]:
         """Solves the inner part of the quadratic minimization problem for a
         given V matrix (see Abadie and Gardeazabal :cite:`basque2003`).
 
@@ -508,6 +510,7 @@ class VanillaOptimMixin:
         constraints = LinearConstraint(A=np.full(n_c, 1.0), lb=1.0, ub=1.0)
 
         x0 = np.full(n_c, 1 / n_c)
+        t0 = time.perf_counter()
         res = minimize(
             fun=fun,
             x0=x0,
@@ -516,5 +519,22 @@ class VanillaOptimMixin:
             method=qp_method,
             options=qp_options,
         )
+        elapsed_ms = float((time.perf_counter() - t0) * 1000.0)
         W, loss_W = res["x"], res["fun"]
+        if return_diagnostics:
+            diagnostics = {
+                "solver": qp_method,
+                "role": "inner_w_given_v",
+                "x_dim": int(n_c),
+                "elapsed_ms": elapsed_ms,
+                "nit": None if getattr(res, "nit", None) is None else int(res.nit),
+                "nfev": None if getattr(res, "nfev", None) is None else int(res.nfev),
+                "njev": None if getattr(res, "njev", None) is None else int(res.njev),
+                "success": bool(res.success),
+                "status": None if getattr(res, "status", None) is None else int(res.status),
+                "message": str(res.message),
+                "fun": None if getattr(res, "fun", None) is None else float(res.fun),
+                "options": dict(qp_options or {}),
+            }
+            return W, loss_W.item(), diagnostics
         return W, loss_W.item()

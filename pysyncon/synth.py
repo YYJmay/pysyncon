@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing import Union, Optional, Literal
+import time
 
 import numpy as np
 import pandas as pd
@@ -25,6 +26,7 @@ class Synth(BaseSynth, VanillaOptimMixin):
         self.loss_W: Optional[float] = None
         self.V: Optional[np.ndarray] = None
         self.loss_V: Optional[float] = None
+        self.fit_diagnostics: Optional[dict] = None
 
     def fit(
         self,
@@ -137,11 +139,54 @@ class Synth(BaseSynth, VanillaOptimMixin):
         Z0_arr = Z0.to_numpy()
         Z1_arr = Z1.to_numpy()
 
+        inner_diagnostics: list[dict] = []
+
+        def _inner_summary() -> dict:
+            elapsed = [float(item.get("elapsed_ms", 0.0)) for item in inner_diagnostics]
+            nit = [
+                int(item["nit"])
+                for item in inner_diagnostics
+                if item.get("nit") is not None
+            ]
+            nfev = [
+                int(item["nfev"])
+                for item in inner_diagnostics
+                if item.get("nfev") is not None
+            ]
+            failures = [
+                item
+                for item in inner_diagnostics
+                if not bool(item.get("success", False))
+            ]
+            return {
+                "calls": int(len(inner_diagnostics)),
+                "total_ms": float(np.sum(elapsed)) if elapsed else 0.0,
+                "mean_ms": float(np.mean(elapsed)) if elapsed else None,
+                "median_ms": float(np.median(elapsed)) if elapsed else None,
+                "p95_ms": float(np.percentile(elapsed, 95)) if elapsed else None,
+                "nit_total": int(np.sum(nit)) if nit else None,
+                "nfev_total": int(np.sum(nfev)) if nfev else None,
+                "success_count": int(len(inner_diagnostics) - len(failures)),
+                "failure_count": int(len(failures)),
+            }
+
         if custom_V is not None:
             V_mat = np.diag(custom_V)
-            W, loss_W = self.w_optimize(V_mat=V_mat, X0=X0_arr, X1=X1_arr)
+            W, loss_W, inner_diag = self.w_optimize(
+                V_mat=V_mat,
+                X0=X0_arr,
+                X1=X1_arr,
+                return_diagnostics=True,
+            )
+            inner_diagnostics.append(inner_diag)
             loss_V = self.calc_loss_V(W=W, Z0=Z0_arr, Z1=Z1_arr)
             self.W, self.loss_W, self.V, self.loss_V = W, loss_W, custom_V, loss_V
+            self.fit_diagnostics = {
+                "outer_solver": "none",
+                "v_projection": "custom_V",
+                "inner_summary": _inner_summary(),
+                "inner_calls": inner_diagnostics,
+            }
             return
 
         n_r, _ = X0_arr.shape
@@ -169,17 +214,49 @@ class Synth(BaseSynth, VanillaOptimMixin):
 
         def fun(x):
             V_mat = np.diag(np.abs(x)) / np.sum(np.abs(x))
-            W, _ = self.w_optimize(V_mat=V_mat, X0=X0_arr, X1=X1_arr)
+            W, _, inner_diag = self.w_optimize(
+                V_mat=V_mat,
+                X0=X0_arr,
+                X1=X1_arr,
+                return_diagnostics=True,
+            )
+            inner_diagnostics.append(inner_diag)
             loss_V = self.calc_loss_V(W=W, Z0=Z0_arr, Z1=Z1_arr)
             return loss_V
 
+        outer_t0 = time.perf_counter()
         res = minimize(fun=fun, x0=x0, method=optim_method, options=optim_options)
+        outer_elapsed_ms = float((time.perf_counter() - outer_t0) * 1000.0)
         V_mat = np.diag(np.abs(res["x"])) / np.sum(np.abs(res["x"]))
-        W, loss_W = self.w_optimize(V_mat=V_mat, X0=X0_arr, X1=X1_arr)
+        W, loss_W, inner_diag = self.w_optimize(
+            V_mat=V_mat,
+            X0=X0_arr,
+            X1=X1_arr,
+            return_diagnostics=True,
+        )
+        inner_diagnostics.append(inner_diag)
         loss_V = self.calc_loss_V(W=W, Z0=Z0_arr, Z1=Z1_arr)
 
         self.W, self.loss_W, self.V, self.loss_V = W, loss_W, V_mat.diagonal(), loss_V
         self.W_names = Z0.columns
+        self.fit_diagnostics = {
+            "outer_solver": optim_method,
+            "v_parameterization": "abs_normalize",
+            "v_projection": "abs_normalize",
+            "optim_initial": optim_initial,
+            "optim_options": dict(optim_options or {}),
+            "outer_result": {
+                "elapsed_ms": outer_elapsed_ms,
+                "nit": None if getattr(res, "nit", None) is None else int(res.nit),
+                "nfev": None if getattr(res, "nfev", None) is None else int(res.nfev),
+                "success": bool(res.success),
+                "status": None if getattr(res, "status", None) is None else int(res.status),
+                "message": str(res.message),
+                "fun": None if getattr(res, "fun", None) is None else float(res.fun),
+            },
+            "inner_summary": _inner_summary(),
+            "inner_calls": inner_diagnostics,
+        }
 
     @staticmethod
     def calc_loss_V(W: np.ndarray, Z0: np.ndarray, Z1: np.ndarray) -> float:
